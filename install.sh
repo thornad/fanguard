@@ -28,6 +28,9 @@ cat > "$PLIST" <<PL
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key><true/>
   <key>ThrottleInterval</key><integer>10</integer>
+  <!-- The nano malloc zone keeps freed pages dirty; with a sample every second its footprint
+       crept up by MBs per hour while live heap stayed ~300 KB. The regular zone returns them. -->
+  <key>EnvironmentVariables</key><dict><key>MallocNanoZone</key><string>0</string></dict>
   <key>StandardErrorPath</key><string>/var/log/fanguard.log</string>
   <key>StandardOutPath</key><string>/var/log/fanguard.log</string>
 </dict>
