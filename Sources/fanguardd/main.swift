@@ -164,20 +164,27 @@ func readerLoop() {
         var buffer = Data()
         var samples = 0
         let h = out.fileHandleForReading
-        while true {
-            let chunk = h.availableData
-            if chunk.isEmpty {
-                // An empty read while macmon still runs is not EOF; give it a moment.
-                if p.isRunning { usleep(200_000); if p.isRunning { continue } }
-                break
-            }
-            buffer.append(chunk)
-            while let nl = buffer.firstIndex(of: 0x0A) {
-                let line = buffer[buffer.startIndex..<nl]
-                buffer.removeSubrange(buffer.startIndex...nl)
-                if let obj = try? JSONSerialization.jsonObject(with: line) as? [String: Any] {
-                    controller.handle(sample: obj)
-                    samples += 1
+        // This thread never returns to a run loop, so nothing drains its autorelease pool: each
+        // iteration gets its own pool, or the Foundation objects made by reads, JSON parsing and
+        // the per-sample work accumulate forever (~1.2 MB/min).
+        var streamEnded = false
+        while !streamEnded {
+            autoreleasepool {
+                let chunk = h.availableData
+                if chunk.isEmpty {
+                    // An empty read while macmon still runs is not EOF; give it a moment.
+                    if p.isRunning { usleep(200_000); if p.isRunning { return } }
+                    streamEnded = true
+                    return
+                }
+                buffer.append(chunk)
+                while let nl = buffer.firstIndex(of: 0x0A) {
+                    let line = buffer[buffer.startIndex..<nl]
+                    buffer.removeSubrange(buffer.startIndex...nl)
+                    if let obj = try? JSONSerialization.jsonObject(with: line) as? [String: Any] {
+                        controller.handle(sample: obj)
+                        samples += 1
+                    }
                 }
             }
         }
