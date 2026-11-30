@@ -5,10 +5,13 @@ import IOKit
 /// channel GPU_CLTM) and its highest clock, without root. Adapted from Okle42/cool42 (MIT),
 /// Sources/Cool42Core/GPUStats.swift.
 final class GPUThrottle {
-    private typealias CopyChannelsInGroup = @convention(c) (CFString, CFString?, UInt64, UInt64, UInt64) -> CFMutableDictionary?
+    // The Copy/Create functions return +1 (owned) objects. Declared as Unmanaged so each result is
+    // released with takeRetainedValue(); returning plain CF types here made Swift retain them again,
+    // leaking every sample dictionary (~6 KB per second, gigabytes over days).
+    private typealias CopyChannelsInGroup = @convention(c) (CFString, CFString?, UInt64, UInt64, UInt64) -> Unmanaged<CFMutableDictionary>?
     private typealias CreateSubscription = @convention(c) (UnsafeMutableRawPointer?, CFMutableDictionary, UnsafeMutablePointer<Unmanaged<CFMutableDictionary>?>?, UInt64, CFTypeRef?) -> UnsafeMutableRawPointer?
-    private typealias CreateSamples = @convention(c) (UnsafeMutableRawPointer, CFMutableDictionary, CFTypeRef?) -> CFDictionary?
-    private typealias CreateSamplesDelta = @convention(c) (CFDictionary, CFDictionary, CFTypeRef?) -> CFDictionary?
+    private typealias CreateSamples = @convention(c) (UnsafeMutableRawPointer, CFMutableDictionary, CFTypeRef?) -> Unmanaged<CFDictionary>?
+    private typealias CreateSamplesDelta = @convention(c) (CFDictionary, CFDictionary, CFTypeRef?) -> Unmanaged<CFDictionary>?
     private typealias Iterate = @convention(c) (CFDictionary, @convention(block) (CFDictionary) -> Int32) -> Void
     private typealias StateCount = @convention(c) (CFDictionary) -> Int32
     private typealias StateName = @convention(c) (CFDictionary, Int32) -> CFString?
@@ -33,7 +36,7 @@ final class GPUThrottle {
         func sym<T>(_ n: String, _ t: T.Type) -> T? { dlsym(lib, n).map { unsafeBitCast($0, to: t) } }
         guard let copy = sym("IOReportCopyChannelsInGroup", CopyChannelsInGroup.self),
               let create = sym("IOReportCreateSubscription", CreateSubscription.self),
-              let chans = copy("GPU Stats" as CFString, "CLTM-induced GPU Performance States" as CFString, 0, 0, 0)
+              let chans = copy("GPU Stats" as CFString, "CLTM-induced GPU Performance States" as CFString, 0, 0, 0)?.takeRetainedValue()
         else { return }
         createSamples = sym("IOReportCreateSamples", CreateSamples.self)
         samplesDelta = sym("IOReportCreateSamplesDelta", CreateSamplesDelta.self)
@@ -43,16 +46,16 @@ final class GPUThrottle {
         stateRes = sym("IOReportStateGetResidency", StateRes.self)
         chanName = sym("IOReportChannelGetChannelName", GetName.self)
         sub = create(nil, chans, &subbed, 0, nil)
-        if let sub, let subbed, let cs = createSamples { prev = cs(sub, subbed.takeUnretainedValue(), nil) }
+        if let sub, let subbed, let cs = createSamples { prev = cs(sub, subbed.takeUnretainedValue(), nil)?.takeRetainedValue() }
     }
 
     /// CLTM-capped share (%) since the previous call, nil if IOReport is unavailable.
     func sample() -> Double? {
         guard let sub, let subbed, let cs = createSamples, let sd = samplesDelta, let it = iterate,
               let sc = stateCount, let sn = stateName, let sr = stateRes,
-              let cur = cs(sub, subbed.takeUnretainedValue(), nil) else { return nil }
+              let cur = cs(sub, subbed.takeUnretainedValue(), nil)?.takeRetainedValue() else { return nil }
         defer { prev = cur }
-        guard let prev, let delta = sd(prev, cur, nil) else { return nil }
+        guard let prev, let delta = sd(prev, cur, nil)?.takeRetainedValue() else { return nil }
         var no = 0.0, total = 0.0
         let cn = chanName
         it(delta) { item in
