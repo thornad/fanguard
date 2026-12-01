@@ -1,4 +1,6 @@
 import Foundation
+import IOKit
+import IOKit.pwr_mgt
 import FanGuardCore
 
 // fanguardd: root daemon. Reads GPU temperature from `macmon pipe`, applies the
@@ -64,6 +66,70 @@ final class Controller {
     private var held: Double?          // rpm currently forced, nil = automatic
     private var fanCount = 0
     private(set) var lastSample = Date.distantPast
+    private var lastTemp = Double.nan
+    private var lastMaxRPM = 3625.0
+    /// Why FanGuard is not controlling the fans right now (sleep, dark wake, pre-sleep cool-down), nil = normal.
+    private var paused: String?
+    private var coolingDown = false
+
+    /// Full wake has the Graphics capability (bit 2) in IOPMrootDomain's "System Capabilities"; a dark wake
+    /// (maintenance, or the SMC's thermal-emergency loop) does not. During a dark wake the fans must stay on
+    /// macOS, which runs them "silent".
+    static func fullyAwake() -> Bool {
+        let root = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IOPMrootDomain"))
+        guard root != 0 else { return true }
+        defer { IOObjectRelease(root) }
+        guard let v = IORegistryEntryCreateCFProperty(root, "System Capabilities" as CFString, kCFAllocatorDefault, 0)?
+            .takeRetainedValue() as? Int else { return true }
+        return v & 0x2 != 0
+    }
+
+    /// System is about to sleep. If the GPU is hot, run the fans at full speed for up to `maxCool` seconds
+    /// (macOS waits up to 30 s for the reply), so it does not go to sleep hot and fall into the SMC's
+    /// thermal-emergency sleep/wake loop. Then hand the fans to macOS, forget burst/curve state, and reply.
+    func prepareForSleep(maxCool: TimeInterval = 25, reply: @escaping () -> Void) {
+        lock.lock()
+        let config = Config.load().sanitized(maxRPM: lastMaxRPM)
+        let hot = config.mode != .auto && lastTemp.isFinite && lastTemp >= config.startTemp
+        if hot && !coolingDown {
+            coolingDown = true; paused = "pre-sleep cool-down"
+            let n = max(fanCount, 2), rpm = Int(lastMaxRPM)
+            if held == nil { for f in 0..<n { smc(["fan", "\(f)", "-v", "\(rpm)"]) }; for f in 0..<n { smc(["fan", "\(f)", "-m", "1"]) } }
+            for f in 0..<n { smc(["fan", "\(f)", "-v", "\(rpm)"]) }
+            held = lastMaxRPM
+            log(String(format: "system sleep requested while hot (GPU %.1f C): full speed for up to %.0f s first", lastTemp, maxCool))
+            let start = Date(), release = config.releaseTemp
+            lock.unlock()
+            func check() {
+                lock.lock(); let t = lastTemp; lock.unlock()
+                let waited = Date().timeIntervalSince(start)
+                if waited >= maxCool || (t.isFinite && t < release) {
+                    log(String(format: "cool-down done after %.0f s (GPU %.1f C)", waited, t))
+                    self.enterSleep(reply: reply)
+                } else {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 1, execute: check)
+                }
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1, execute: check)
+            return
+        }
+        lock.unlock()
+        enterSleep(reply: reply)
+    }
+
+    private func enterSleep(reply: () -> Void) {
+        lock.lock()
+        coolingDown = false; paused = "system asleep"
+        autoLocked(reason: "system sleep")
+        curve = Curve(); burst = ThrottleBurst(); burstWasOn = false
+        lock.unlock()
+        reply()
+    }
+
+    /// The system woke (fully or dark). Control resumes from the sensor loop once a full wake is seen.
+    func didWake() {
+        lock.lock(); if paused != nil { paused = "waking" }; lock.unlock()
+    }
 
     /// Gives a freshly started sensor stream the full watchdog window.
     func streamStarted() { lock.lock(); lastSample = Date(); lock.unlock() }
@@ -91,9 +157,24 @@ final class Controller {
         let rpms = fans.map { ($0["rpm"] as? Double) ?? Double(($0["rpm"] as? Int) ?? 0) }
         let maxRPM = fans.compactMap { ($0["max_rpm"] as? Double) ?? ($0["max_rpm"] as? Int).map(Double.init) }.min() ?? 3625
         let config = Config.load().sanitized(maxRPM: maxRPM)
+        lastTemp = temp; lastMaxRPM = maxRPM
         var note = ""
         var want: Double?
         let cltm = gpu.sample()
+        // Sleep, dark wake and pre-sleep cool-down: leave the fans alone (the cool-down holds them itself).
+        let awake = Controller.fullyAwake()
+        if !awake && paused == nil { paused = "dark wake" }
+        if paused != nil && !coolingDown {
+            if awake {
+                log("full wake: fan control resumes (\(paused!))")
+                paused = nil
+                curve = Curve(); burst = ThrottleBurst(); burstWasOn = false
+            } else {
+                if held != nil { autoLocked(reason: paused!) }
+                return
+            }
+        }
+        if coolingDown { return }
         let busyNow = d["gpu_active_ratio"] as? Double
         let burstLeft = burst.update(cltm: cltm, config: config, now: Date(), gpuBusy: busyNow)
         if (burstLeft != nil) != burstWasOn {
@@ -247,6 +328,28 @@ watchdog.setEventHandler {
     }
 }
 watchdog.resume()
+
+// System sleep/wake notifications (IOKit message codes: iokit_common_msg(0x270/0x280/0x300)).
+var powerRootPort: io_connect_t = 0
+var powerNotifyPort: IONotificationPortRef?
+var powerNotifier: io_object_t = 0
+powerRootPort = IORegisterForSystemPower(nil, &powerNotifyPort, { _, _, messageType, messageArgument in
+    let id = Int(bitPattern: messageArgument)
+    switch messageType {
+    case 0xE000_0270:   // kIOMessageCanSystemSleep: never veto idle sleep
+        IOAllowPowerChange(powerRootPort, id)
+    case 0xE000_0280:   // kIOMessageSystemWillSleep: cool down if hot, hand fans back, then reply
+        controller.prepareForSleep { IOAllowPowerChange(powerRootPort, id) }
+    case 0xE000_0300:   // kIOMessageSystemHasPoweredOn (full or dark wake)
+        controller.didWake()
+    default: break
+    }
+}, &powerNotifier)
+if powerRootPort != 0, let p = powerNotifyPort {
+    IONotificationPortSetDispatchQueue(p, .main)
+} else {
+    log("could not register for sleep/wake notifications; dark-wake check still applies")
+}
 
 Thread.detachNewThread { readerLoop() }
 dispatchMain()
