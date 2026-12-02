@@ -117,7 +117,7 @@ final class Controller {
         enterSleep(reply: reply)
     }
 
-    private func enterSleep(reply: () -> Void) {
+    func enterSleep(reply: () -> Void) {
         lock.lock()
         coolingDown = false; paused = "system asleep"
         autoLocked(reason: "system sleep")
@@ -338,8 +338,10 @@ powerRootPort = IORegisterForSystemPower(nil, &powerNotifyPort, { _, _, messageT
     switch messageType {
     case 0xE000_0270:   // kIOMessageCanSystemSleep: never veto idle sleep
         IOAllowPowerChange(powerRootPort, id)
-    case 0xE000_0280:   // kIOMessageSystemWillSleep: cool down if hot, hand fans back, then reply
-        controller.prepareForSleep { IOAllowPowerChange(powerRootPort, id) }
+    case 0xE000_0280:   // kIOMessageSystemWillSleep: hand fans back, reset state, reply
+        // Hand the fans to macOS at once (a pre-sleep cool-down cannot cool a GPU that is still
+        // working, and only delayed sleep; prepareForSleep is kept for an idle-GPU variant).
+        controller.enterSleep { IOAllowPowerChange(powerRootPort, id) }
     case 0xE000_0300:   // kIOMessageSystemHasPoweredOn (full or dark wake)
         controller.didWake()
     default: break
